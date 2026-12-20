@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Super Tobi — Twitter Feed Puller
-Uses the twitterapi.io API key to pull:
+Set TWITTER_FEED_PROVIDER=blipbird and BLIPBIRD_API_KEY for paid first-page
+reads. The default still uses TWITTER_API_KEY from config/api_keys.env.
 - Mentions of @toby_solutions
-- Timeline / home feed
+- Recent posts from the configured handle
 - Interesting topics in AI, Solana, open source, embedded systems
-- DMs (if API supports it)
 """
 
 import os
@@ -63,8 +63,37 @@ def get_api_key():
     return None
 
 
+def use_blipbird():
+    return os.getenv("TWITTER_FEED_PROVIDER") == "blipbird"
+
+
 def twitter_request(endpoint, params=None):
-    """Make a request to twitterapi.io."""
+    """Read one page. Abort a failed paid pull before writing a partial cache."""
+    if use_blipbird():
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("Set BLIPBIRD_API_KEY for the selected feed provider")
+        try:
+            response = requests.get(
+                f"https://api.blipbird.com/twitter/{endpoint}",
+                headers={"X-API-Key": key}, params=params or {},
+                timeout=30, allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"Feed request failed (HTTP {response.status_code})")
+            page = response.json()
+        except (requests.RequestException, ValueError):
+            raise RuntimeError("Feed request failed or returned invalid JSON") from None
+
+        if not isinstance(page, dict) or page.get("status") == "error":
+            raise RuntimeError("Invalid feed response")
+        if endpoint == "user/last_tweets":
+            page = page.get("data")
+        if not isinstance(page, dict) or not isinstance(page.get("tweets"), list):
+            raise RuntimeError("Missing tweets in feed response")
+        return page
+
+
     api_key = get_api_key()
     if not api_key:
         print("❌ No Twitter API key found")
@@ -118,7 +147,7 @@ def get_user_tweets():
         return []
 
     tweets = result.get("tweets", [])
-    if not tweets:
+    if not tweets and not use_blipbird():
         # Fallback: use advanced_search with from: operator
         result = twitter_request("tweet/advanced_search", {
             "query": f"from:{TWITTER_HANDLE}",
@@ -238,6 +267,7 @@ def pull_full_feed():
         "own_tweets": own_tweets,
         "topics": topics,
     }
+    os.makedirs(os.path.dirname(TWITTER_CACHE), exist_ok=True)
     with open(TWITTER_CACHE, "w") as f:
         json.dump(cache, f, indent=2)
 
@@ -279,4 +309,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as exc:
+        sys.exit(str(exc))
